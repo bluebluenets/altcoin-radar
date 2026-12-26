@@ -1,0 +1,16 @@
+.env
+**/.env
+radar.db
+**/radar.db
+paper_trading.db
+**/paper_trading.db
+latest_signals.json
+**/latest_signals.json
+local_quant_cache/
+*.zip
+.venv/
+**/.venv/
+__pycache__/
+**/__pycache__/
+*.py[cod]
+*.log

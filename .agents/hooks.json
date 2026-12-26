@@ -1,0 +1,36 @@
+{
+  "altcoin-radar-safety": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "run_command|read_file|view_file|edit_file|write_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "..\\altcoin_radar\\.venv\\Scripts\\python.exe ..\\scripts\\hook_runner.py --event pre-tool",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "write_file|edit_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "..\\altcoin_radar\\.venv\\Scripts\\python.exe ..\\scripts\\hook_runner.py --event post-tool",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "..\\altcoin_radar\\.venv\\Scripts\\python.exe ..\\scripts\\hook_runner.py --event stop",
+        "timeout": 15
+      }
+    ]
+  }
+}
