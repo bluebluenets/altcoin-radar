@@ -1,4 +1,5 @@
 .env
+local_channels.json
 radar.db
 paper_trading.db
 latest_signals.json

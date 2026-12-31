@@ -52,6 +52,7 @@ class AccountProfile:
     max_per_side: int
     early_be_r: float = 0.0         # >0 时浮盈触及 +early_be_r 提前将 SL 移至无损保本位
     is_main: bool = False
+    major_only: bool = False        # True 时仅接收 BTC/ETH 独立主流币信号
 
 
 DEFAULT_PROFILES: Tuple[AccountProfile, ...] = (
@@ -162,6 +163,25 @@ DEFAULT_PROFILES: Tuple[AccountProfile, ...] = (
         max_per_side=config.PAPER_MAX_PER_SIDE,
         early_be_r=0.0,
         is_main=False,
+    ),
+    AccountProfile(
+        account_id="MAJOR_FIB_BTCETH",
+        display_name="独立·主流币BTC/ETH Fib反转(1H/4H)",
+        short_name="主流币·Fib反转",
+        entry_slot="low",
+        exit_mode="tp1_50_be",
+        sizing_mode="risk_fixed",
+        fixed_leverage=0,
+        allow_short=True,
+        allow_long=True,
+        use_btc_spike_filter=False,
+        use_btc_macro_trend_filter=False,
+        use_v_rebound_brake=False,
+        max_concurrent=2,
+        max_per_side=2,
+        early_be_r=0.0,
+        is_main=False,
+        major_only=True,
     ),
 )
 
@@ -492,6 +512,8 @@ class PaperTrader:
         ts_ms: int,
         enforce_cooldown_hours: float = 0.0,
         v_rebound_brake: bool = False,
+        major_only_dispatch: bool = False,
+        bypass_macro_bull: bool = False,
     ) -> Dict[str, str]:
         sym = symbol.upper()
         side = side.lower()
@@ -502,6 +524,8 @@ class PaperTrader:
 
         with self._lock, self.conn:
             for prof in DEFAULT_PROFILES:
+                if prof.major_only != major_only_dispatch:
+                    continue
                 if side == "short" and not prof.allow_short:
                     results[prof.account_id] = "SKIP_SIDE_DISABLED"
                     continue
@@ -525,7 +549,7 @@ class PaperTrader:
 
                 # 1) 双向宏观风控开关校验
                 if prof.use_btc_macro_trend_filter:
-                    if side == "short" and macro["is_macro_bull"]:
+                    if side == "short" and macro["is_macro_bull"] and (not bypass_macro_bull):
                         self.conn.execute(
                             "UPDATE paper_accounts SET skipped_btc_bull = skipped_btc_bull + 1 WHERE account_id = ?",
                             (prof.account_id,),
@@ -752,6 +776,48 @@ class PaperTrader:
 
         return results
 
+    def on_major_fib_signal(
+        self,
+        sig: Any,
+        btc_status: Optional[BTCStatus] = None,
+        now_ms: Optional[int] = None,
+    ) -> Dict[str, str]:
+        """将 BTC/ETH 独立 Fib 1.113–1.618 反转信号仅分发至 MAJOR_FIB_BTCETH 独立账本。"""
+        sym = str(getattr(sig, "symbol", "")).upper()
+        side = str(getattr(sig, "side", "")).lower()
+        cur_p = float(getattr(sig, "current_price", 0.0) or 0.0)
+        ep = float(getattr(sig, "entry_price", 0.0) or 0.0)
+        sl_p = float(getattr(sig, "sl", 0.0) or 0.0)
+        tp1_p = float(getattr(sig, "tp1", 0.0) or 0.0)
+        tp2_p = float(getattr(sig, "tp2", 0.0) or 0.0)
+        if not sym or side not in ("long", "short") or cur_p <= 0 or ep <= 0 or sl_p <= 0 or tp1_p <= 0:
+            return {}
+
+        macro = self.refresh_btc_macro_status(btc_status=btc_status)
+        ts_ms = int(now_ms if now_ms is not None else self.client.now_ms())
+        tf = str(getattr(sig, "timeframe", "4H")).upper()
+        cd_h = config.MAJOR_FIB_1H_COOLDOWN_HOURS if tf == "1H" else config.MAJOR_FIB_4H_COOLDOWN_HOURS
+        dec = int(getattr(sig, "price_decimals", 2))
+        return self._dispatch_order_to_profiles(
+            symbol=sym,
+            side=side,
+            setup_mode=f"主流币Fib({tf} {getattr(sig, 'zone_label', '')})",
+            score=80,
+            price_decimals=dec,
+            cur_price=cur_p,
+            slot_prices={"low": ep, "mid": ep, "high": ep},
+            sl_price=sl_p,
+            tp1_price=tp1_p,
+            tp2_price=tp2_p,
+            is_ultra_thin=False,
+            macro=macro,
+            default_iv_h=8,
+            ts_ms=ts_ms,
+            enforce_cooldown_hours=cd_h,
+            v_rebound_brake=False,
+            major_only_dispatch=True,
+        )
+
     def on_signal(
         self,
         signal: CandidateSignal,
@@ -788,6 +854,7 @@ class PaperTrader:
             ts_ms=ts_ms,
             enforce_cooldown_hours=config.COOLDOWN_HOURS,
             v_rebound_brake=bool(getattr(signal, "v_rebound_brake", False)),
+            bypass_macro_bull=bool(getattr(signal, "is_elite_resonance", False)),
         )
 
     def on_long_signal(

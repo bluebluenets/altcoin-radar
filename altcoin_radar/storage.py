@@ -83,7 +83,8 @@ class RadarStorage:
                     fill_level INTEGER NOT NULL DEFAULT 0,
                     channel_msg_id INTEGER,
                     invalid_replied INTEGER NOT NULL DEFAULT 0,
-                    setup_mode TEXT NOT NULL DEFAULT ''
+                    setup_mode TEXT NOT NULL DEFAULT '',
+                    side TEXT NOT NULL DEFAULT 'short'
                 )
                 """
             )
@@ -125,6 +126,7 @@ class RadarStorage:
             self._ensure_column("signal_records", "channel_msg_id", "INTEGER")
             self._ensure_column("signal_records", "invalid_replied", "INTEGER NOT NULL DEFAULT 0")
             self._ensure_column("signal_records", "setup_mode", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column("signal_records", "side", "TEXT NOT NULL DEFAULT 'short'")
 
     # ==================== OI 历史追踪（4h 衰减 + 15m 突增校验） ====================
 
@@ -348,8 +350,10 @@ class RadarStorage:
         channel_msg_id: Optional[int] = None,
         created_at: Optional[int] = None,
         setup_mode: str = "",
+        side: str = "short",
     ) -> int:
         ts = int(created_at if created_at is not None else time.time())
+        norm_side = "long" if str(side or "").strip().lower() == "long" else "short"
         with self._lock, self.conn:
             cur = self.conn.execute(
                 """
@@ -357,9 +361,9 @@ class RadarStorage:
                     symbol, created_at, score,
                     entry_low, entry_high, entry_mid,
                     sl, tp1, tp2, rr, status, pnl_r, fill_level,
-                    channel_msg_id, invalid_replied, setup_mode
+                    channel_msg_id, invalid_replied, setup_mode, side
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', 0.0, 0, ?, 0, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', 0.0, 0, ?, 0, ?, ?)
                 """,
                 (
                     symbol.upper(),
@@ -374,6 +378,7 @@ class RadarStorage:
                     float(rr),
                     channel_msg_id,
                     str(setup_mode or "").upper(),
+                    norm_side,
                 ),
             )
             return int(cur.lastrowid)
@@ -460,20 +465,33 @@ class RadarStorage:
         symbol: str,
         max_age_hours: float = 24.0,
         now_ts: Optional[int] = None,
+        side: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         """获取某币种最近 24 小时内的雷达信号记录，供实盘监控匹配参考 TP1/SL。"""
         now = int(now_ts if now_ts is not None else time.time())
         since_ts = now - int(max_age_hours * 3600)
+        norm_side = str(side or "").strip().lower()
         with self._lock:
-            row = self.conn.execute(
-                """
-                SELECT * FROM signal_records
-                WHERE symbol = ? AND created_at >= ?
-                ORDER BY created_at DESC
-                LIMIT 1
-                """,
-                (symbol.upper(), since_ts),
-            ).fetchone()
+            if norm_side:
+                row = self.conn.execute(
+                    """
+                    SELECT * FROM signal_records
+                    WHERE symbol = ? AND created_at >= ? AND side = ?
+                    ORDER BY created_at DESC
+                    LIMIT 1
+                    """,
+                    (symbol.upper(), since_ts, norm_side),
+                ).fetchone()
+            else:
+                row = self.conn.execute(
+                    """
+                    SELECT * FROM signal_records
+                    WHERE symbol = ? AND created_at >= ?
+                    ORDER BY created_at DESC
+                    LIMIT 1
+                    """,
+                    (symbol.upper(), since_ts),
+                ).fetchone()
         return dict(row) if row is not None else None
 
     def update_signal_record(

@@ -15,7 +15,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict
 
+import numpy as np
+import pandas as pd
+
 import config
+from major_fib import detect_major_fib_on_df
 from notifier import TelegramNotifier
 from paper_trader import DEFAULT_PROFILES, MAIN_ACCOUNT_ID, PROFILE_MAP, PaperTrader
 
@@ -73,8 +77,9 @@ def test_v26_config_and_profiles() -> None:
     assert PROFILE_MAP[MAIN_ACCOUNT_ID].exit_mode == "tp1_50_be"
     assert PROFILE_MAP[MAIN_ACCOUNT_ID].use_btc_macro_trend_filter is True
     assert PROFILE_MAP["CMP_EARLY_BE"].early_be_r == 0.80
-    assert len(DEFAULT_PROFILES) == 6
-    print("[PASS] 1. V2.6 配置护栏与 6 账本矩阵检验通过")
+    assert PROFILE_MAP["MAJOR_FIB_BTCETH"].major_only is True
+    assert len(DEFAULT_PROFILES) == 7
+    print("[PASS] 1. V2.6 配置护栏与 7 账本矩阵（含主流币独立账本）检验通过")
 
 
 def test_partial_tp1_then_tp2_and_be_accounting() -> None:
@@ -309,7 +314,239 @@ def test_v26_l1_long_badges_and_low_oi_warn() -> None:
 
     zero_oi_tags = TelegramNotifier._collect_risk_tags(_dummy_sig(0.0))
     assert "低OI小盘" not in zero_oi_tags
-    print("[PASS] 4. L1精选低多标签与 OI<15M 温和警示（不拦截、0值不误报）检验通过")
+
+    elite_sig = _dummy_sig(25_000_000.0)
+    elite_sig.is_elite_resonance = True
+    elite_tags = TelegramNotifier._collect_risk_tags(elite_sig)
+    assert "⭐ 精选共振(IFVG+VEGAS+OI≥15M)" in elite_tags
+    print("[PASS] 4. L1精选低多标签、OI<15M温和警示与精选共振标签检验通过")
+
+
+def test_major_fib_detection_and_isolation() -> None:
+    # 1) 构造严格已收盘 4H K 线：前波段 0%=1000, 100%=1100 (rng=100)，回撤到 1050 (>=0.382)
+    #    倒数第 2 根刺穿 1.113 (1111.3) 达 1118 (<=1.272=1127.2)，最后 1 根收回 1105 (<1111.3)
+    n = 60
+    idx = pd.date_range("2026-12-01", periods=n, freq="4h", tz="UTC")
+    op = np.full(n, 1040.0)
+    hi = np.full(n, 1045.0)
+    lo = np.full(n, 1035.0)
+    cl = np.full(n, 1040.0)
+    lo[15], hi[15] = 1000.0, 1010.0  # 0% swing low
+    hi[30], lo[30] = 1100.0, 1090.0  # 100% swing high
+    lo[42], hi[42] = 1045.0, 1055.0  # pullback >= 0.382 * 100
+    hi[-2], cl[-2] = 1118.0, 1112.0  # spike into 1.113~1.272
+    hi[-1], lo[-1], cl[-1] = 1110.0, 1100.0, 1105.0  # snapback < 1111.3
+    df_short = pd.DataFrame({"Open": op, "High": hi, "Low": lo, "Close": cl, "Volume": np.ones(n) * 100}, index=idx)
+
+    sig_s = detect_major_fib_on_df("ETHUSDT", "4H", df_short, current_price=1104.0, price_decimals=2)
+    assert sig_s is not None and sig_s.side == "short"
+    assert sig_s.zone_label == "1.113~1.272"
+    assert sig_s.entry_price > 1104.0  # 严格防挂单倒挂
+    assert sig_s.sl > sig_s.entry_price and sig_s.tp1 < sig_s.entry_price and sig_s.tp2 < sig_s.tp1
+    card_s = TelegramNotifier.format_major_fib_card(sig_s, btc_label="BTC 正常")
+    assert "主流币 Fib 反转｜ETHUSDT" in card_s and "<code>1.113~1.272</code>" in card_s
+
+    # 2) 镜像多头假跌破反转（0%=1100, 100%=1000，反弹 >=0.382，刺穿 988.7 收回 995）
+    op2 = np.full(n, 1060.0)
+    hi2 = np.full(n, 1065.0)
+    lo2 = np.full(n, 1055.0)
+    cl2 = np.full(n, 1060.0)
+    hi2[15], lo2[15] = 1100.0, 1090.0  # 0% swing high
+    lo2[30], hi2[30] = 1000.0, 1010.0  # 100% swing low
+    hi2[42], lo2[42] = 1055.0, 1045.0  # bounce >= 0.382 * 100
+    lo2[-2], cl2[-2] = 982.0, 988.0    # spike down into 1.113~1.272
+    lo2[-1], hi2[-1], cl2[-1] = 990.0, 1000.0, 995.0  # snapback > 988.7
+    df_long = pd.DataFrame({"Open": op2, "High": hi2, "Low": lo2, "Close": cl2, "Volume": np.ones(n) * 100}, index=idx)
+
+    sig_l = detect_major_fib_on_df("BTCUSDT", "4H", df_long, current_price=996.0, price_decimals=1)
+    assert sig_l is not None and sig_l.side == "long"
+    assert sig_l.entry_price < 996.0  # 严格防挂单倒挂
+    assert sig_l.sl < sig_l.entry_price and sig_l.tp1 > sig_l.entry_price and sig_l.tp2 > sig_l.tp1
+
+    # 3) 验证 MAJOR_FIB_BTCETH 与山寨主账本严格隔离
+    with tempfile.TemporaryDirectory() as td:
+        trader = _make_trader(Path(td))
+        try:
+            res_m = trader.on_major_fib_signal(sig_s, now_ms=1_700_000_000_000)
+            assert res_m == {"MAJOR_FIB_BTCETH": "PLACED"}, f"主流币信号不应串入山寨账本: {res_m}"
+
+            res_a = trader._dispatch_order_to_profiles(
+                symbol="TESTALTUSDT",
+                side="short",
+                setup_mode="MODE_A",
+                score=85,
+                price_decimals=4,
+                cur_price=99.0,
+                slot_prices={"low": 100.0},
+                sl_price=104.0,
+                tp1_price=94.0,
+                tp2_price=90.0,
+                is_ultra_thin=False,
+                macro=trader._btc_macro_state,
+                default_iv_h=8,
+                ts_ms=1_700_000_000_000,
+            )
+            assert "MAJOR_FIB_BTCETH" not in res_a, "山寨信号不应串入主流币账本"
+            assert res_a[MAIN_ACCOUNT_ID] == "PLACED"
+        finally:
+            trader.close()
+    print("[PASS] 5. 主流币 Fib 1.113–1.618 双向识别、防倒挂卡片与独立账本隔离检验通过")
+
+
+def test_elite_short_macro_bypass_and_long_stats_tracking() -> None:
+    from storage import RadarStorage
+    from tracker import SignalTracker
+
+    # 1) 精选共振空单穿透 BTC 日线多头区，但仍受 5m 急刹车与 BTC 急拉硬拦截
+    with tempfile.TemporaryDirectory() as td:
+        trader = _make_trader(Path(td))
+        try:
+            t0 = 1_700_000_000_000
+            bull_macro = dict(trader._btc_macro_state, is_macro_bull=True, is_pumping=False)
+            res_norm = trader._dispatch_order_to_profiles(
+                symbol="NORMUSDT",
+                side="short",
+                setup_mode="MODE_A",
+                score=85,
+                price_decimals=4,
+                cur_price=99.0,
+                slot_prices={"low": 100.0},
+                sl_price=104.0,
+                tp1_price=94.0,
+                tp2_price=90.0,
+                is_ultra_thin=False,
+                macro=bull_macro,
+                default_iv_h=8,
+                ts_ms=t0,
+                bypass_macro_bull=False,
+            )
+            assert res_norm[MAIN_ACCOUNT_ID] == "SKIP_BTC_MACRO_BULL"
+
+            res_elite = trader._dispatch_order_to_profiles(
+                symbol="ELITEUSDT",
+                side="short",
+                setup_mode="MODE_A",
+                score=90,
+                price_decimals=4,
+                cur_price=99.0,
+                slot_prices={"low": 100.0},
+                sl_price=104.0,
+                tp1_price=94.0,
+                tp2_price=90.0,
+                is_ultra_thin=False,
+                macro=bull_macro,
+                default_iv_h=8,
+                ts_ms=t0,
+                bypass_macro_bull=True,
+            )
+            assert res_elite[MAIN_ACCOUNT_ID] == "PLACED"
+
+            res_brake = trader._dispatch_order_to_profiles(
+                symbol="BRAKEUSDT",
+                side="short",
+                setup_mode="MODE_A",
+                score=90,
+                price_decimals=4,
+                cur_price=99.0,
+                slot_prices={"low": 100.0},
+                sl_price=104.0,
+                tp1_price=94.0,
+                tp2_price=90.0,
+                is_ultra_thin=False,
+                macro=bull_macro,
+                default_iv_h=8,
+                ts_ms=t0,
+                v_rebound_brake=True,
+                bypass_macro_bull=True,
+            )
+            assert res_brake[MAIN_ACCOUNT_ID] == "SKIP_5M_V_BRAKE"
+
+            pump_macro = dict(bull_macro, is_pumping=True)
+            res_pump = trader._dispatch_order_to_profiles(
+                symbol="PUMPUSDT",
+                side="short",
+                setup_mode="MODE_A",
+                score=90,
+                price_decimals=4,
+                cur_price=99.0,
+                slot_prices={"low": 100.0},
+                sl_price=104.0,
+                tp1_price=94.0,
+                tp2_price=90.0,
+                is_ultra_thin=False,
+                macro=pump_macro,
+                default_iv_h=8,
+                ts_ms=t0,
+                bypass_macro_bull=True,
+            )
+            assert res_pump[MAIN_ACCOUNT_ID] == "SKIP_BTC_PUMP"
+        finally:
+            trader.close()
+
+    # 2) storage side 隔离 + tracker 双向 1m/5m 核验 + build_stats_report 多空拆分
+    class _FakeCandleClient:
+        def __init__(self, now_s: int, bars_map: Dict[str, pd.DataFrame]) -> None:
+            self._now_s = now_s
+            self._bars_map = bars_map
+
+        def now_ts(self) -> int:
+            return self._now_s
+
+        def get_candles(self, symbol: str, granularity: str = "1m", limit: int = 200) -> pd.DataFrame:
+            return self._bars_map[symbol]
+
+    base_ts = 1_700_000_000
+    t_idx = pd.to_datetime([base_ts + 60, base_ts + 120, base_ts + 180], unit="s", utc=True)
+    bars_map = {
+        # 多单 WIN_TP1: 先回踩接满两批 (99.0<=99.0), 下一根冲破 TP1 (106.5>=106.0)
+        "LWINUSDT": pd.DataFrame(
+            {"Open": [100.5, 99.5, 103.0], "High": [100.6, 106.5, 107.0], "Low": [98.9, 99.2, 102.0], "Close": [99.4, 106.2, 106.5], "Volume": [100.0, 100.0, 100.0]},
+            index=t_idx,
+        ),
+        # 多单 LOSS_SL (悲观先判止损): 先接第一批 (99.8<=100.0), 下一根同时打 SL (95.5<=96.0) 和 TP1 (107.0>=106.0) -> 必判 SL
+        "LLOSSUSDT": pd.DataFrame(
+            {"Open": [100.5, 99.9, 97.0], "High": [100.6, 107.0, 98.0], "Low": [99.8, 95.5, 96.5], "Close": [99.9, 105.0, 97.5], "Volume": [100.0, 100.0, 100.0]},
+            index=t_idx,
+        ),
+        # 多单 INVALIDATED: 未成交前直接拉过 TP1 (106.5>=106.0 且 low 100.5>100.0)
+        "LINVUSDT": pd.DataFrame(
+            {"Open": [101.0, 103.0, 105.0], "High": [106.5, 107.0, 106.0], "Low": [100.5, 102.5, 104.0], "Close": [106.0, 106.5, 105.0], "Volume": [100.0, 100.0, 100.0]},
+            index=t_idx,
+        ),
+    }
+
+    with tempfile.TemporaryDirectory() as td:
+        st = RadarStorage(Path(td) / "test_radar_v26.db")
+        try:
+            st.create_signal_record("LWINUSDT", 80, 99.0, 100.0, 99.5, 95.5, 106.0, 109.0, 1.62, created_at=base_ts, setup_mode="VWAP_L1_LONG", side="long")
+            st.create_signal_record("LLOSSUSDT", 80, 99.0, 100.0, 99.5, 96.0, 106.0, 109.0, 1.86, created_at=base_ts, setup_mode="VWAP_L1_LONG", side="long")
+            st.create_signal_record("LINVUSDT", 80, 99.0, 100.0, 99.5, 96.0, 106.0, 109.0, 1.86, created_at=base_ts, setup_mode="VWAP_L1_LONG", side="long")
+            st.create_signal_record("SHRTUSDT", 85, 100.0, 101.0, 100.5, 105.0, 94.0, 90.0, 1.44, created_at=base_ts, setup_mode="MODE_A", side="short")
+
+            # side='short' 不得误匹配同币种 'long'
+            assert st.get_recent_signal_for_symbol("LWINUSDT", now_ts=base_ts + 60, side="short") is None
+            assert st.get_recent_signal_for_symbol("SHRTUSDT", now_ts=base_ts + 60, side="short") is not None
+
+            tracker = SignalTracker(_FakeCandleClient(base_ts + 300, bars_map), st)  # type: ignore[arg-type]
+            # 仅核验 3 笔多单（跳过空单以免查空字典）
+            with st._lock:
+                st.conn.execute("UPDATE signal_records SET status = 'WIN_TP1', pnl_r = 1.40, filled_at = ? WHERE symbol = 'SHRTUSDT'", (base_ts + 60,))
+                st.conn.commit()
+            updated = tracker.verify_open_signals(now_ts=base_ts + 300)
+            assert updated == 3
+
+            recs = {r["symbol"]: r for r in st.get_signal_records()}
+            assert recs["LWINUSDT"]["status"] == "WIN_TP1" and float(recs["LWINUSDT"]["pnl_r"]) > 1.5
+            assert recs["LLOSSUSDT"]["status"] == "LOSS_SL" and float(recs["LLOSSUSDT"]["pnl_r"]) < -1.0
+            assert recs["LINVUSDT"]["status"] == "INVALIDATED" and float(recs["LINVUSDT"]["pnl_r"]) == 0.0
+
+            report = tracker.build_stats_report()
+            assert "多空拆分" in report
+            assert "🟢[多]" in report and "🔴[空]" in report
+            assert "推送信号" in report
+        finally:
+            st.close()
+    print("[PASS] 6. 精选共振空单穿透宏观多头区 + /stats L1低多双向精准核验与多空拆分检验通过")
 
 
 if __name__ == "__main__":
@@ -317,4 +554,6 @@ if __name__ == "__main__":
     test_partial_tp1_then_tp2_and_be_accounting()
     test_pessimistic_sl_before_early_be_and_macro_switch()
     test_v26_l1_long_badges_and_low_oi_warn()
+    test_major_fib_detection_and_isolation()
+    test_elite_short_macro_bypass_and_long_stats_tracking()
     print("\n✅ ALL V2.6 QUANT & PAPER-TRADING TESTS PASSED!")

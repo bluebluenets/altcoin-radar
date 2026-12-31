@@ -264,11 +264,40 @@ class CandidateSignal:
     minutes_to_funding: Optional[int] = None
     near_funding_warn: str = ""
     safe_leverage: int = 5
+    has_bear_ifvg: bool = False
+    vegas_bear_aligned: bool = False
+    is_elite_resonance: bool = False
     rejection_reasons: List[str] = field(default_factory=list)
 
     @property
     def is_demo(self) -> bool:
         return self.mode in ("DEMO", "CHECK")
+
+
+def _detect_bear_ifvg_closed(df_1h_closed: pd.DataFrame, ref_price: float, lookback: int = 24) -> bool:
+    """基于严格已收盘 1H K 线检测看跌 IFVG（上涨 FVG 被阴线砸穿中轴线反转为上方压力区）。"""
+    if df_1h_closed is None or len(df_1h_closed) < 6 or ref_price <= 0:
+        return False
+    h_op = df_1h_closed["Open"].to_numpy(dtype=float)
+    h_hi = df_1h_closed["High"].to_numpy(dtype=float)
+    h_lo = df_1h_closed["Low"].to_numpy(dtype=float)
+    h_cl = df_1h_closed["Close"].to_numpy(dtype=float)
+    i = len(df_1h_closed) - 1
+    k_start = max(2, i - lookback)
+    lo_band, hi_band = ref_price * 0.985, ref_price * 1.055
+    for k in range(k_start, i + 1):
+        if h_hi[k - 2] < h_lo[k]:
+            z_lo, z_hi = float(h_hi[k - 2]), float(h_lo[k])
+            mid = 0.5 * (z_lo + z_hi)
+            if k < i and np.any(h_cl[k + 1 : i + 1] < mid):
+                later_cl, later_op = h_cl[k + 1 : i + 1], h_op[k + 1 : i + 1]
+                inv_hits = np.nonzero((later_cl < mid) & (later_cl < later_op))[0]
+                if len(inv_hits) > 0:
+                    m = k + 1 + int(inv_hits[0])
+                    if m == i or not np.any(h_cl[m + 1 : i + 1] > z_hi):
+                        if (z_hi >= lo_band and z_lo <= hi_band) or (i - m) <= 6:
+                            return True
+    return False
 
 
 class AltcoinRadarStrategy:
@@ -533,8 +562,8 @@ class AltcoinRadarStrategy:
             price, int(raw_price_place) if raw_price_place not in (None, "") else None
         )
 
-        # 1) 1H K 线 + 36H 波段计算
-        df_1h = add_indicators(to_beijing_naive(self.client.get_candles(sym, "1H", limit=80)))
+        # 1) 1H K 线 + 36H 波段计算（limit=200 零额外请求，供 Vegas EMA144/169 与 IFVG 计算）
+        df_1h = add_indicators(to_beijing_naive(self.client.get_candles(sym, "1H", limit=200)))
         if len(df_1h) < 20:
             if mode == "LIVE":
                 return None
@@ -562,9 +591,9 @@ class AltcoinRadarStrategy:
             or (pump_amp_pct >= 22.0 and change_24h_pct >= 8.0)
         )
 
-        # 2) 拉取 15m / 4H / 1D K 线
+        # 2) 拉取 15m / 4H / 1D K 线（4H limit=180 零额外请求，供 Vegas EMA144≈1H EMA576 计算）
         df_15m = add_indicators(to_beijing_naive(self.client.get_candles(sym, "15m", limit=50)))
-        df_4h = add_indicators(to_beijing_naive(self.client.get_candles(sym, "4H", limit=40)))
+        df_4h = add_indicators(to_beijing_naive(self.client.get_candles(sym, "4H", limit=180)))
         df_1d = to_beijing_naive(self.client.get_candles(sym, "1D", limit=90))
 
         if len(df_15m) < 20 or len(df_4h) < 10 or df_1d.empty:
@@ -1059,6 +1088,23 @@ class AltcoinRadarStrategy:
         high_90d, recent_swing_high_90d = self._detect_recent_swing_high_90d(df_1d)
         scan_time_bj = datetime.now(config.BEIJING_TZ).strftime("%Y-%m-%d %H:%M:%S UTC+8")
 
+        # V2.6 精选共振标签（严格已收盘 K 线，仅作标签展示，不改变原 V2.6 硬门槛与打分）
+        has_bear_ifvg = False
+        vegas_bear_aligned = False
+        if len(df_1h) >= 10:
+            df_1h_cl = df_1h.iloc[:-1]
+            has_bear_ifvg = _detect_bear_ifvg_closed(df_1h_cl, price, lookback=24)
+            cl_1h_s = df_1h_cl["Close"].astype(float)
+            e144_1h = float(cl_1h_s.ewm(span=144, adjust=False).mean().iloc[-1])
+            e169_1h = float(cl_1h_s.ewm(span=169, adjust=False).mean().iloc[-1])
+            e144_4h = e144_1h
+            if len(df_4h) >= 20:
+                cl_4h_s = df_4h.iloc[:-1]["Close"].astype(float)
+                e144_4h = float(cl_4h_s.ewm(span=144, adjust=False).mean().iloc[-1])
+            vegas_bear_aligned = bool((price < max(e144_1h, e169_1h)) or (e144_1h < e144_4h))
+        oi_ge_15m = bool((oi_usdt == 0.0) or (oi_usdt >= config.LOW_OI_WARN_USDT))
+        is_elite_resonance = bool(has_bear_ifvg and vegas_bear_aligned and oi_ge_15m)
+
         return CandidateSignal(
             symbol=sym,
             mode=mode,
@@ -1149,6 +1195,9 @@ class AltcoinRadarStrategy:
             minutes_to_funding=minutes_to_funding,
             near_funding_warn=near_funding_warn,
             safe_leverage=safe_leverage,
+            has_bear_ifvg=has_bear_ifvg,
+            vegas_bear_aligned=vegas_bear_aligned,
+            is_elite_resonance=is_elite_resonance,
             rejection_reasons=rejection_reasons,
         )
 

@@ -43,7 +43,8 @@ python main.py --export-json
     "margin_mode": "isolated",
     "sl_trigger_type": "mark_price",
     "max_concurrent_positions": 4,
-    "single_symbol_mutex": true
+    "single_symbol_mutex": true,
+    "major_signal_channel_configured": false
   },
   "signals": [
     {

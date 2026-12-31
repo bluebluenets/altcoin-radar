@@ -2,13 +2,23 @@
 
 仓库里不包含任何私人密钥、频道 ID 或数据库。把 `altcoin_radar/.env.example` 复制成 `altcoin_radar/.env`，填上你自己的配置就能跑。**别把 `.env` 提交到公开仓库。**
 
+> **给 AI 助手 / 帮忙配置的人（先读这 4 条）**
+> 1. **不需要交易所账号、不需要 Bitget API Key**：全部行情扫描、画图、`4H` 主流币 Fib、模拟盘和 `--export-json` **100% 使用 Bitget 公开只读 GET 接口**。只有需要同步个人实盘持仓 `/holds` 时才选填只读 API。
+> 2. **安全边界**：本仓库严禁出现任何下单、撤单、改杠杆、划转、提现接口。部署前务必运行 `python scripts/guard.py` 与 `python altcoin_radar/test_v26.py`。
+> 3. **给长辈 / 零基础用户收提醒的最佳路线（国内直连免代理）**：不需要装 Telegram、不需要教命令行——优先用**飞书群自定义机器人 Webhook**（或企业微信群机器人 / PushPlus 微信服务号），写一个极简定时脚本每 5 分钟执行一次 `python altcoin_radar/main.py --export-json`，去重后把 `signals` 数组格式化成中文卡片 POST 到 Webhook 即可。
+> 4. **信号来源字段（`latest_signals.json` -> `signals[].source`）**：
+>    - `MAJOR_FIB_REVERSAL`：BTC/ETH 纯 `4H` Fib `1.113–1.618` 假突破反转（推荐重点推送）；
+>    - `VWAP_PULLBACK_LONG_L1`：过 L1 门槛的强势现货回踩低多；
+>    - `RADAR_S_SHORT`：S 级暴涨山寨空单（可优先推 `is_elite_resonance: true` 的精选共振单）。
+
 ---
 
 ## 1. 申请 Telegram 机器人和私人频道
 
-程序分两个窗口用起来比较清爽：
+程序分窗口用起来比较清爽：
 - **机器人私聊（`TELEGRAM_CHAT_ID`）**：平时发 `/top`、`/check`、`/long`、`/pa`、`/paper`、`/holds`、`/stats`、`/status` 查盘用，不自动刷屏；
-- **私人频道（`SIGNAL_CHANNEL_ID`）**：只推符合条件的 S 级空单、L1 低多和持仓预警，防止聊天记录把信号顶没了。
+- **私人频道（`SIGNAL_CHANNEL_ID`）**：推符合条件的 S 级空单（BTC 多头区仅放行 `⭐ 精选共振`）、L1 低多和持仓预警，防止聊天记录把信号顶没了；
+- **主流币独立频道（`MAJOR_SIGNAL_CHANNEL_ID`，可选）**：只推 `BTCUSDT / ETHUSDT` 纯 `4H` Fib `1.113–1.618` 假突破反转信号。
 
 ### 拿 `TELEGRAM_BOT_TOKEN`
 1. 在 Telegram 搜 `@BotFather`，点 Start。

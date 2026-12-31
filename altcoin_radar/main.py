@@ -24,6 +24,7 @@ import config
 from bitget_client import BitgetPublicClient
 from bot_handler import TelegramBotHandler
 from chart_gen import generate_dual_chart, generate_pa_smc_chart
+from major_fib import MajorFibScanner
 from notifier import TelegramNotifier, _strip_html
 from pa_smc import PASMCAnalyzer
 from paper_trader import PaperTrader
@@ -131,6 +132,7 @@ def run_scan_cycle(
     client: BitgetPublicClient,
     paper_trader: Optional[PaperTrader] = None,
     pa_analyzer: Optional[PASMCAnalyzer] = None,
+    major_scanner: Optional[MajorFibScanner] = None,
 ) -> int:
     """执行一轮 V2.6 公共雷达扫描 + 1m/5m 战绩核验 + 实证双核（VWAP低多 + V2.6雷达空）分发与组合C宏观风控。"""
     print(
@@ -165,13 +167,19 @@ def run_scan_cycle(
             except Exception:
                 pass
 
-        # 私人频道精筛：通过 5m 急刹车 + 非 BTC 急拉 + 非 BTC 日线主升浪（组合 C 顺势风控）
+        # 私人频道精筛：通过 5m 急刹车 + 非 BTC 急拉；精选共振(IFVG+VEGAS+OI≥15M)特批穿透 BTC 日线多头区拦截
+        macro_bull_blocked = is_macro_bull and (not sig.is_elite_resonance)
         if (
             config.SIGNAL_CHANNEL_ID
             and not sig.v_rebound_brake
             and not btc_status.is_pumping
-            and not is_macro_bull
+            and not macro_bull_blocked
         ):
+            if is_macro_bull and sig.is_elite_resonance:
+                print(
+                    f"[{bj_now_str()}] ⭐ 精选共振空单特批放行 {sig.symbol}"
+                    f"（命中 IFVG+VEGAS+OI≥15M，穿透 BTC 日线多头区拦截）"
+                )
             dispatch_signal(
                 sig,
                 notifier=notifier,
@@ -181,10 +189,10 @@ def run_scan_cycle(
                 target_chat_id=config.SIGNAL_CHANNEL_ID,
                 include_delete=False,
             )
-        elif sig.v_rebound_brake or is_macro_bull or btc_status.is_pumping:
+        elif sig.v_rebound_brake or macro_bull_blocked or btc_status.is_pumping:
             print(
                 f"[{bj_now_str()}] 🛡 频道风控拦截空单 {sig.symbol}"
-                f"（5m急刹车={sig.v_rebound_brake} / BTC急拉={btc_status.is_pumping} / BTC日线多头区={is_macro_bull}）"
+                f"（5m急刹车={sig.v_rebound_brake} / BTC急拉={btc_status.is_pumping} / BTC日线多头区={is_macro_bull} / 精选共振={sig.is_elite_resonance}）"
             )
 
         if paper_trader is not None:
@@ -256,6 +264,38 @@ def run_scan_cycle(
                         storage.record_alert(
                             cd_key, high_24h=float(it["price"]), price=float(it["price"])
                         )
+                        cur_p = float(it["price"])
+                        bid_first = min(float(it["entry_high"]), cur_p * 0.997)
+                        bid_deep = min(float(it["entry_low"]), cur_p * 0.992)
+                        e_low = min(bid_deep, bid_first)
+                        e_high = max(bid_deep, bid_first)
+                        e_mid = (e_low + e_high) / 2.0
+                        sl_p = float(it["sl"])
+                        tp1_p = float(it["tp1"])
+                        tp2_p = float(it.get("tp2") or tp1_p)
+                        if e_low > sl_p > 0 and tp1_p > e_high:
+                            rr_l = round((tp1_p - e_mid) / (e_mid - sl_p), 2)
+                            score_l = int(
+                                round(min(99.0, max(60.0, 65.0 + float(it.get("alpha_4h_pct") or 0.0) * 2.0)))
+                            )
+                            rec_l_id = storage.create_signal_record(
+                                symbol=sym_l,
+                                score=score_l,
+                                entry_low=e_low,
+                                entry_high=e_high,
+                                entry_mid=e_mid,
+                                sl=sl_p,
+                                tp1=tp1_p,
+                                tp2=tp2_p,
+                                rr=rr_l,
+                                channel_msg_id=ch_mid,
+                                created_at=client.now_ts(),
+                                setup_mode="VWAP_L1_LONG",
+                                side="long",
+                            )
+                            print(
+                                f"[{bj_now_str()}] 📝 已写入 24H 战绩记分牌（L1低多 signal_records id={rec_l_id}, channel_msg_id={ch_mid}）"
+                            )
                         print(
                             f"[{bj_now_str()}] 🟢 ✅ 已向私人频道推送 V2.6 王牌 VWAP 低多："
                             f"{sym_l} (Alpha {it['alpha_4h_pct']:+.1f}%, RR 1:{it['rr']:.2f}, msg_id={ch_mid})"
@@ -270,6 +310,56 @@ def run_scan_cycle(
             f"[{bj_now_str()}] [WARN] 强势低多扫描分发失败: "
             f"{config.redact_sensitive(exc)}"
         )
+
+    # 3) 核心引擎 C：主流币（BTC / ETH）独立 Fib 1.113–1.618 假突破反转（单独推至 MAJOR_SIGNAL_CHANNEL_ID）
+    if major_scanner is not None:
+        try:
+            major_sigs = major_scanner.scan_once()
+            for m_sig in major_sigs:
+                if paper_trader is not None:
+                    try:
+                        m_res = paper_trader.on_major_fib_signal(m_sig, btc_status=btc_status)
+                        print(f"[{bj_now_str()}] 🧪 模拟实盘主流币Fib分发({m_sig.symbol} {m_sig.timeframe}): {m_res}")
+                    except Exception as exc:
+                        print(
+                            f"[{bj_now_str()}] [WARN] 模拟实盘主流币Fib分发失败: "
+                            f"{config.redact_sensitive(exc)}"
+                        )
+                if config.MAJOR_SIGNAL_CHANNEL_ID:
+                    cd_key = f"MAJOR_FIB_{m_sig.symbol}_{m_sig.timeframe}_{m_sig.side}"
+                    cd_h = (
+                        config.MAJOR_FIB_1H_COOLDOWN_HOURS
+                        if m_sig.timeframe == "1H"
+                        else config.MAJOR_FIB_4H_COOLDOWN_HOURS
+                    )
+                    if storage.can_alert(
+                        cd_key,
+                        current_high_24h=m_sig.current_price,
+                        cooldown_hours=cd_h,
+                        new_high_tolerance=1.05,
+                    ):
+                        cap = notifier.format_major_fib_card(m_sig, btc_label=btc_status.label)
+                        try:
+                            mid = notifier.send_text(
+                                cap, chat_id=config.MAJOR_SIGNAL_CHANNEL_ID, parse_mode="HTML"
+                            )
+                            storage.record_alert(
+                                cd_key, high_24h=m_sig.current_price, price=m_sig.current_price
+                            )
+                            print(
+                                f"[{bj_now_str()}] 📐 ✅ 已向主流币频道推送 {m_sig.symbol} "
+                                f"[{m_sig.timeframe} {m_sig.side} {m_sig.zone_label}] (msg_id={mid})"
+                            )
+                        except Exception as exc:
+                            print(
+                                f"[{bj_now_str()}] [WARN] 主流币频道推送失败({m_sig.symbol}): "
+                                f"{config.redact_sensitive(exc)}"
+                            )
+        except Exception as exc:
+            print(
+                f"[{bj_now_str()}] [WARN] 主流币 Fib 扫描异常: "
+                f"{config.redact_sensitive(exc)}"
+            )
 
     # 核验 PENDING / FILLED 历史 S 级信号（扣 0.12% 费用滑点 + 未成交失效静音回复频道原消息）
     updated_cnt = tracker.verify_open_signals(now_ts=client.now_ts())
@@ -346,6 +436,7 @@ def export_signals_json(
                 "is_ultra_thin": s.is_ultra_thin,
                 "hourly_funding_pct": s.hourly_funding_pct,
                 "v_rebound_brake": s.v_rebound_brake,
+                "is_elite_resonance": bool(s.is_elite_resonance),
                 "exit_plan": "50% TP1 + 50% BE -> TP2",
                 "tags": s.orderflow.tags,
             }
@@ -383,6 +474,33 @@ def export_signals_json(
             }
         )
 
+    # 同步导出主流币（BTC / ETH）Fib 1.113–1.618 独立反转信号
+    try:
+        for m_sig in MajorFibScanner(client=strategy.client).scan_once():
+            signals_out.append(
+                {
+                    "symbol": m_sig.symbol,
+                    "side": m_sig.side,
+                    "source": "MAJOR_FIB_REVERSAL",
+                    "pattern": f"FIB_{m_sig.timeframe}_{m_sig.zone_label}",
+                    "score": 80,
+                    "current_price": m_sig.current_price,
+                    "entry_price": m_sig.entry_price,
+                    "sl": m_sig.sl,
+                    "sl_pct": m_sig.sl_pct,
+                    "tp1": m_sig.tp1,
+                    "tp2": m_sig.tp2,
+                    "rr_tp1": m_sig.rr_tp1,
+                    "recommended_safe_leverage": m_sig.safe_leverage,
+                    "margin_mode": "isolated",
+                    "is_ultra_thin": False,
+                    "exit_plan": "50% TP1 + 50% BE -> TP2",
+                    "tags": [f"主流币Fib({m_sig.timeframe})", m_sig.zone_label],
+                }
+            )
+    except Exception:
+        pass
+
     payload = {
         "version": config.APP_VERSION,
         "generated_at_bj": bj_now_str(),
@@ -413,6 +531,7 @@ def export_signals_json(
             "sl_trigger_type": "mark_price",
             "max_concurrent_positions": config.PAPER_MAX_CONCURRENT,
             "single_symbol_mutex": True,
+            "major_signal_channel_configured": bool(config.MAJOR_SIGNAL_CHANNEL_ID),
         },
         "signals": signals_out,
     }
@@ -434,6 +553,7 @@ def main() -> int:
     with RadarStorage(db_path=config.DB_PATH) as storage:
         strategy = AltcoinRadarStrategy(client=client, storage=storage)
         pa_analyzer = PASMCAnalyzer(client=client)
+        major_scanner = MajorFibScanner(client=client)
         tracker = SignalTracker(client=client, storage=storage, notifier=notifier)
 
         try:
@@ -463,6 +583,7 @@ def main() -> int:
                     notifier=notifier,
                     storage=storage,
                     client=client,
+                    major_scanner=major_scanner,
                 )
                 return 0
 
@@ -475,6 +596,10 @@ def main() -> int:
             )
             print(
                 f"  • 私人信号频道：{config.SIGNAL_CHANNEL_ID}（仅推 V2.6 S级空单 + L1精选VWAP低多 + 实盘风控警报）"
+            )
+            print(
+                f"  • 主流币独立频道：{config.MAJOR_SIGNAL_CHANNEL_ID or '未配置（仅跑本地模拟账本）'}"
+                f"（BTC/ETH Fib 1.113–1.618 1H/4H 反转专线）"
             )
             print(
                 f"  • Bitget 只读同步：每 {config.BITGET_SYNC_INTERVAL_SECONDS}s 静默同步（仅 GET 持仓/委托/计划单）"
@@ -529,6 +654,23 @@ def main() -> int:
                     f"{config.redact_sensitive(exc)}"
                 )
 
+            # 3b) 向主流币（BTC/ETH）独立策略频道发送连通测试消息
+            if config.MAJOR_SIGNAL_CHANNEL_ID:
+                try:
+                    m_msg_id = notifier.send_text(
+                        f"✅ {config.APP_VERSION} 主流币(BTC/ETH) Fib 1.113–1.618 独立专线已连通（1H/4H 多空双向假突破反转）",
+                        chat_id=config.MAJOR_SIGNAL_CHANNEL_ID,
+                    )
+                    print(
+                        f"[{bj_now_str()}] ✅ 已向主流币频道 {config.MAJOR_SIGNAL_CHANNEL_ID} 发送连通消息"
+                        f" (msg_id={m_msg_id})"
+                    )
+                except Exception as exc:
+                    print(
+                        f"[{bj_now_str()}] [WARN] 主流币频道 {config.MAJOR_SIGNAL_CHANNEL_ID} 发送测试消息失败: "
+                        f"{config.redact_sensitive(exc)}"
+                    )
+
             # 4) 启动后台线程（私聊 7 指令监听 + Bitget 45s 只读同步 + 模拟实盘 60s 撮合）
             bot_handler = TelegramBotHandler(
                 storage=storage,
@@ -572,6 +714,7 @@ def main() -> int:
                         client=client,
                         paper_trader=paper_trader,
                         pa_analyzer=pa_analyzer,
+                        major_scanner=major_scanner,
                     )
                 except requests.exceptions.RequestException as exc:
                     print(

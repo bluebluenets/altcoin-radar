@@ -106,13 +106,14 @@ class SignalTracker:
             if df_bars.empty:
                 continue
 
+            side = str(rec.get("side") or "short").lower()
             entry_low = float(rec["entry_low"])
             entry_high = float(rec["entry_high"])
             entry_mid = float(rec["entry_mid"])
             sl = float(rec["sl"])
             tp1 = float(rec["tp1"])
             rr = float(rec["rr"])
-            unit_risk = sl - entry_mid
+            unit_risk = (entry_mid - sl) if side == "long" else (sl - entry_mid)
 
             status = str(rec["status"])
             closed_at: Optional[int] = rec["closed_at"]
@@ -140,64 +141,139 @@ class SignalTracker:
                 vol = float(row["Volume"])
                 last_close_in_window = close
 
-                if status == "PENDING":
-                    # 未成交前直接砸到 TP1（踏空）或放量/跳空直接冲穿止损 SL -> 结构失效撤单
-                    if low <= tp1 and high < entry_low:
-                        status = "INVALIDATED"
-                        closed_at = candle_ts
-                        pnl_r = 0.0
-                        break
-                    if (op > entry_high and high >= sl) or (
-                        high >= sl and close >= sl and avg_vol_all > 0 and vol >= 2.0 * avg_vol_all
-                    ):
-                        status = "INVALIDATED"
-                        closed_at = candle_ts
-                        pnl_r = 0.0
-                        break
+                if side == "long":
+                    if status == "PENDING":
+                        # 未成交前直接拉到 TP1（踏空）或放量/跳空直接跌穿止损 SL -> 结构失效撤单
+                        if high >= tp1 and low > entry_high:
+                            status = "INVALIDATED"
+                            closed_at = candle_ts
+                            pnl_r = 0.0
+                            break
+                        if (op < entry_low and low <= sl) or (
+                            low <= sl and close <= sl and avg_vol_all > 0 and vol >= 2.0 * avg_vol_all
+                        ):
+                            status = "INVALIDATED"
+                            closed_at = candle_ts
+                            pnl_r = 0.0
+                            break
 
-                    if high >= entry_high:
-                        status = "FILLED"
-                        fill_level = 2
-                        filled_at = candle_ts
-                        continue
-                    if high >= entry_low:
-                        status = "FILLED"
-                        fill_level = 1
-                        filled_at = candle_ts
-                        continue
+                        if low <= entry_low:
+                            if low <= sl:
+                                status = "LOSS_SL"
+                                fill_level = 2
+                                filled_at = candle_ts
+                                closed_at = candle_ts
+                                fee_r = self._fee_in_r(1.0, entry_mid, unit_risk)
+                                pnl_r = round(-1.0 - fee_r, 2)
+                                break
+                            status = "FILLED"
+                            fill_level = 2
+                            filled_at = candle_ts
+                            continue
+                        if low <= entry_high:
+                            if low <= sl:
+                                status = "LOSS_SL"
+                                fill_level = 2
+                                filled_at = candle_ts
+                                closed_at = candle_ts
+                                fee_r = self._fee_in_r(1.0, entry_mid, unit_risk)
+                                pnl_r = round(-1.0 - fee_r, 2)
+                                break
+                            status = "FILLED"
+                            fill_level = 1
+                            filled_at = candle_ts
+                            continue
 
-                if status == "FILLED":
-                    if filled_at is not None and candle_ts <= filled_at:
-                        continue
-                    if high >= sl:
-                        status = "LOSS_SL"
-                        fill_level = 2
-                        closed_at = candle_ts
-                        fee_r = self._fee_in_r(1.0, entry_mid, unit_risk)
-                        pnl_r = round(-1.0 - fee_r, 2)
-                        break
-                    if fill_level == 1 and high >= entry_high:
-                        fill_level = 2
-                        continue
-                    if low <= tp1:
-                        eff_entry = entry_mid if fill_level == 2 else entry_low
-                        weight = 1.0 if fill_level == 2 else 0.5
-                        gross_r = (
-                            weight * (eff_entry - tp1) / unit_risk
-                            if unit_risk > 0
-                            else rr * weight
-                        )
-                        fee_r = self._fee_in_r(weight, eff_entry, unit_risk)
-                        pnl_r = round(gross_r - fee_r, 2)
-                        status = "WIN_TP1"
-                        closed_at = candle_ts
-                        break
+                    if status == "FILLED":
+                        if filled_at is not None and candle_ts <= filled_at:
+                            continue
+                        if low <= sl:
+                            status = "LOSS_SL"
+                            fill_level = 2
+                            closed_at = candle_ts
+                            fee_r = self._fee_in_r(1.0, entry_mid, unit_risk)
+                            pnl_r = round(-1.0 - fee_r, 2)
+                            break
+                        if fill_level == 1 and low <= entry_low:
+                            fill_level = 2
+                            continue
+                        if high >= tp1:
+                            eff_entry = entry_mid if fill_level == 2 else entry_high
+                            weight = 1.0 if fill_level == 2 else 0.5
+                            gross_r = (
+                                weight * (tp1 - eff_entry) / unit_risk
+                                if unit_risk > 0
+                                else rr * weight
+                            )
+                            fee_r = self._fee_in_r(weight, eff_entry, unit_risk)
+                            pnl_r = round(gross_r - fee_r, 2)
+                            status = "WIN_TP1"
+                            closed_at = candle_ts
+                            break
+                else:
+                    if status == "PENDING":
+                        # 未成交前直接砸到 TP1（踏空）或放量/跳空直接冲穿止损 SL -> 结构失效撤单
+                        if low <= tp1 and high < entry_low:
+                            status = "INVALIDATED"
+                            closed_at = candle_ts
+                            pnl_r = 0.0
+                            break
+                        if (op > entry_high and high >= sl) or (
+                            high >= sl and close >= sl and avg_vol_all > 0 and vol >= 2.0 * avg_vol_all
+                        ):
+                            status = "INVALIDATED"
+                            closed_at = candle_ts
+                            pnl_r = 0.0
+                            break
+
+                        if high >= entry_high:
+                            status = "FILLED"
+                            fill_level = 2
+                            filled_at = candle_ts
+                            continue
+                        if high >= entry_low:
+                            status = "FILLED"
+                            fill_level = 1
+                            filled_at = candle_ts
+                            continue
+
+                    if status == "FILLED":
+                        if filled_at is not None and candle_ts <= filled_at:
+                            continue
+                        if high >= sl:
+                            status = "LOSS_SL"
+                            fill_level = 2
+                            closed_at = candle_ts
+                            fee_r = self._fee_in_r(1.0, entry_mid, unit_risk)
+                            pnl_r = round(-1.0 - fee_r, 2)
+                            break
+                        if fill_level == 1 and high >= entry_high:
+                            fill_level = 2
+                            continue
+                        if low <= tp1:
+                            eff_entry = entry_mid if fill_level == 2 else entry_low
+                            weight = 1.0 if fill_level == 2 else 0.5
+                            gross_r = (
+                                weight * (eff_entry - tp1) / unit_risk
+                                if unit_risk > 0
+                                else rr * weight
+                            )
+                            fee_r = self._fee_in_r(weight, eff_entry, unit_risk)
+                            pnl_r = round(gross_r - fee_r, 2)
+                            status = "WIN_TP1"
+                            closed_at = candle_ts
+                            break
 
             if status in ("PENDING", "FILLED") and now >= expire_ts:
                 if status == "FILLED" and last_close_in_window is not None and unit_risk > 0:
-                    eff_entry = entry_mid if fill_level == 2 else entry_low
-                    weight = 1.0 if fill_level == 2 else 0.5
-                    gross_r = weight * (eff_entry - last_close_in_window) / unit_risk
+                    if side == "long":
+                        eff_entry = entry_mid if fill_level == 2 else entry_high
+                        weight = 1.0 if fill_level == 2 else 0.5
+                        gross_r = weight * (last_close_in_window - eff_entry) / unit_risk
+                    else:
+                        eff_entry = entry_mid if fill_level == 2 else entry_low
+                        weight = 1.0 if fill_level == 2 else 0.5
+                        gross_r = weight * (eff_entry - last_close_in_window) / unit_risk
                     fee_r = self._fee_in_r(weight, eff_entry, unit_risk)
                     pnl_r = round(gross_r - fee_r, 2)
                 else:
@@ -243,6 +319,15 @@ class SignalTracker:
         best = max(records, key=lambda r: float(r["pnl_r"] or 0.0)) if records else None
         worst = min(records, key=lambda r: float(r["pnl_r"] or 0.0)) if records else None
 
+        short_recs = [r for r in records if str(r.get("side") or "short").lower() != "long"]
+        long_recs = [r for r in records if str(r.get("side") or "short").lower() == "long"]
+        short_wins = sum(1 for r in short_recs if r["status"] == "WIN_TP1")
+        short_losses = sum(1 for r in short_recs if r["status"] == "LOSS_SL")
+        short_net_r = sum(float(r["pnl_r"] or 0.0) for r in short_recs)
+        long_wins = sum(1 for r in long_recs if r["status"] == "WIN_TP1")
+        long_losses = sum(1 for r in long_recs if r["status"] == "LOSS_SL")
+        long_net_r = sum(float(r["pnl_r"] or 0.0) for r in long_recs)
+
         return {
             "total": total,
             "filled_count": len(filled),
@@ -255,6 +340,12 @@ class SignalTracker:
             "net_r": round(net_r, 2),
             "best": best,
             "worst": worst,
+            "short_wins": short_wins,
+            "short_losses": short_losses,
+            "short_net_r": round(short_net_r, 2),
+            "long_wins": long_wins,
+            "long_losses": long_losses,
+            "long_net_r": round(long_net_r, 2),
         }
 
     def build_stats_report(
@@ -276,8 +367,9 @@ class SignalTracker:
             f"🕒 <i>{now_bj} ｜ 每笔已扣 0.12% 双边手续费+滑点</i>",
             "",
             f"<b>【近 {days} 天战绩】</b>",
-            f"├─ S 级信号：<code>{s7['total']}</code> ｜ 成交：<code>{s7['filled_count']}</code> (<code>{s7['fill_rate']:.1f}</code>%) ｜ 失效撤单：<code>{s7['invalidated']}</code>",
+            f"├─ 推送信号：<code>{s7['total']}</code> ｜ 成交：<code>{s7['filled_count']}</code> (<code>{s7['fill_rate']:.1f}</code>%) ｜ 失效撤单：<code>{s7['invalidated']}</code>",
             f"├─ 胜负统计：<b>{s7['wins']}胜 / {s7['losses']}负</b>（胜率 <code>{s7['win_rate']:.1f}</code>%）",
+            f"├─ 多空拆分：🔴空 <b>{s7['short_wins']}胜/{s7['short_losses']}负</b> ({s7['short_net_r']:+.2f}R) ｜ 🟢多 <b>{s7['long_wins']}胜/{s7['long_losses']}负</b> ({s7['long_net_r']:+.2f}R)",
             f"└─ 平均盈亏比：1:<code>{s7['avg_rr']:.2f}</code> ｜ 真实净 R：<b>{s7['net_r']:+.2f}R</b>",
         ]
 
@@ -317,8 +409,9 @@ class SignalTracker:
                     st_label = "🧹失效撤单"
                 else:
                     st_label = "⌛24h到期"
+                side_tag = "🟢[多]" if str(r.get("side") or "short").lower() == "long" else "🔴[空]"
                 lines.append(
-                    f"• {dt_str} <b>{_esc(r['symbol'])}</b> ({r['score']}分) ｜ {st_label} ｜ {float(r['pnl_r'] or 0.0):+.2f}R"
+                    f"• {dt_str} {side_tag} <b>{_esc(r['symbol'])}</b> ({r['score']}分) ｜ {st_label} ｜ {float(r['pnl_r'] or 0.0):+.2f}R"
                 )
         else:
             lines.append("")

@@ -274,6 +274,8 @@ class TelegramNotifier:
     @staticmethod
     def _collect_risk_tags(signal: CandidateSignal) -> str:
         notes: List[str] = []
+        if getattr(signal, "is_elite_resonance", False):
+            notes.append("⭐ 精选共振(IFVG+VEGAS+OI≥15M)")
         notes.extend(signal.orderflow.tags)
         if signal.rsi_div_label:
             notes.append(signal.rsi_div_label)
@@ -459,6 +461,8 @@ class TelegramNotifier:
                 else "✅ 全部门槛通过"
             )
             extras = [x for x in (s.ultra_thin_warn, s.short_term_overheat_warn) if x]
+            if getattr(s, "is_elite_resonance", False):
+                extras.insert(0, "⭐ 精选共振(IFVG+VEGAS+OI≥15M)")
             oi_val = float(getattr(s, "oi_usdt", 0.0) or 0.0)
             if 0 < oi_val < config.LOW_OI_WARN_USDT:
                 extras.append(f"⚠️ 低OI小盘({oi_val/1e6:.1f}M<15M)易插针")
@@ -511,6 +515,33 @@ class TelegramNotifier:
         lines.append(
             f"📌 <i>L1精选线：4H Alpha≥{config.CHANNEL_LONG_MIN_ALPHA_4H:g}% + 现货≥{config.CHANNEL_LONG_MIN_SPOT_VOL/1e6:g}M + RR≥{config.CHANNEL_LONG_MIN_RR:g}；止损选「标记价」，TP1平50%+移保本博TP2。</i>"
         )
+        return "\n".join(lines)
+
+    @staticmethod
+    def format_major_fib_card(sig: Any, btc_label: str = "") -> str:
+        """渲染主流币（BTC / ETH）Fib 1.113–1.618 独立反转作战卡（纯数字 code 一键复制）。"""
+        dec = int(getattr(sig, "price_decimals", 2))
+        is_short = str(sig.side).lower() == "short"
+        emoji = "🔴" if is_short else "🟢"
+        dir_cn = "空" if is_short else "多"
+        action_cn = "假突破做空" if is_short else "假跌破做多"
+        lines = [
+            f"{emoji} <b>主流币 Fib 反转｜{_esc(sig.symbol)} [{_esc(sig.timeframe)} · {action_cn}]</b>",
+            f"🎯 <b>触发区间</b>：<code>{_esc(sig.zone_label)}</code>（前波段幅 {sig.swing_range_pct:.2f}%）",
+            "",
+            f"<b>【📌 挂单区】</b>（现价 <code>{fmt_price(sig.current_price, dec)}</code>）",
+            f"├─ <b>挂{dir_cn}点位</b>：<code>{fmt_price(sig.entry_price, dec)}</code>",
+            f"├─ <b>标记价止损</b>：<code>{fmt_price(sig.sl, dec)}</code>  <i>({'+' if is_short else '-'}{sig.sl_pct:.2f}% ｜ 建议安全逐仓 {sig.safe_leverage}x)</i>",
+            f"├─ <b>止盈 TP1</b>：<code>{fmt_price(sig.tp1, dec)}</code>  <i>(1:{sig.rr_tp1:.2f} ｜ 平50%+移无损保本)</i>",
+            f"└─ <b>止盈 TP2</b>：<code>{fmt_price(sig.tp2, dec)}</code>  <i>(1:{sig.rr_tp2:.2f} ｜ 尾仓博弈)</i>",
+            "",
+            "<b>【📐 斐波那契锚点】</b>（严格已收盘 K 线）",
+            f"• 0% 起点 <code>{fmt_price(sig.swing_0_price, dec)}</code> → 100% 终点 <code>{fmt_price(sig.swing_1_price, dec)}</code>",
+            f"• 扩展位 <code>{fmt_price(sig.fib_trigger_price, dec)}</code> ~ <code>{fmt_price(sig.fib_ext_price, dec)}</code>",
+            f"• <b>大盘参考</b>：{_esc(btc_label or '无宏观硬拦截（三段盲测全绿版）')}",
+            "",
+            f"📌 <i>止损必选「标记价格」｜仅作观察参考，手动执行｜🕒 {_esc(sig.scan_time_bj)}</i>",
+        ]
         return "\n".join(lines)
 
     @staticmethod

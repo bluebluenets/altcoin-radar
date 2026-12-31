@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import urllib.parse
 from datetime import timedelta, timezone
@@ -41,10 +42,37 @@ def _env_int(key: str, default: int) -> int:
         return default
 
 
+def _load_local_channels() -> dict[str, str]:
+    """读取可选的本地非敏感频道路由覆盖文件 local_channels.json（仅限频道 ID，不读密钥）。"""
+    path = BASE_DIR / "local_channels.json"
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {
+        k: v.strip()
+        for k, v in data.items()
+        if isinstance(k, str) and isinstance(v, str)
+    }
+
+
+_LOCAL_CHANNELS: dict[str, str] = _load_local_channels()
+
 # ==================== 双窗口推送配置 ====================
 TELEGRAM_BOT_TOKEN: str = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID: str = os.getenv("TELEGRAM_CHAT_ID", "").strip()
-SIGNAL_CHANNEL_ID: str = os.getenv("SIGNAL_CHANNEL_ID", "").strip()
+SIGNAL_CHANNEL_ID: str = (
+    os.getenv("SIGNAL_CHANNEL_ID", "").strip()
+    or _LOCAL_CHANNELS.get("SIGNAL_CHANNEL_ID", "")
+)
+MAJOR_SIGNAL_CHANNEL_ID: str = (
+    os.getenv("MAJOR_SIGNAL_CHANNEL_ID", "").strip()
+    or _LOCAL_CHANNELS.get("MAJOR_SIGNAL_CHANNEL_ID", "")
+)
 PROXY_URL: str = os.getenv("PROXY_URL", "").strip()
 
 # ==================== Bitget V2 只读 API 配置（严禁硬编码） ====================
@@ -280,3 +308,17 @@ CHANNEL_LONG_MIN_SPOT_VOL: float = 2_000_000.0  # V2.6 10个月审计L1高原：
 CHANNEL_LONG_MIN_RR: float = 1.4              # V2.6 10个月审计L1高原：最低计划盈亏比 >= 1.4
 CHANNEL_MIN_CONFLUENCE: int = 2               # 私人频道多策略共振门槛：至少 2 种独立方法重叠命中
 CONFLUENCE_ENTRY_MAX_SPREAD_PCT: float = 3.5  # 多方法建议挂单价最大允许偏差（3.5% 内视为点位重合）
+
+# ==================== 主流币（BTC / ETH）独立 Fib 1.113–1.618 反转策略参数 ====================
+MAJOR_FIB_SYMBOLS: tuple[str, ...] = ("BTCUSDT", "ETHUSDT")
+MAJOR_FIB_TIMEFRAMES: tuple[str, ...] = ("4H",)  # 10个月带严格滑点实测：仅 4H 正期望(PF 1.49)，关停 1H 降噪声与费滑
+MAJOR_FIB_1H_MIN_RNG_PCT: float = 2.5
+MAJOR_FIB_1H_SL_MIN_PCT: float = 1.5
+MAJOR_FIB_1H_SL_MAX_PCT: float = 4.5
+MAJOR_FIB_1H_COOLDOWN_HOURS: float = 6.0
+MAJOR_FIB_4H_MIN_RNG_PCT: float = 4.5
+MAJOR_FIB_4H_SL_MIN_PCT: float = 2.0
+MAJOR_FIB_4H_SL_MAX_PCT: float = 6.0
+MAJOR_FIB_4H_COOLDOWN_HOURS: float = 16.0
+MAJOR_FIB_MIN_RR1: float = 1.1
+MAJOR_FIB_USE_MACRO_FILTER: bool = False  # 10个月+12月盲测：Raw 三段全绿优于 Combo C

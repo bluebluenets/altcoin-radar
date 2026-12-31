@@ -167,7 +167,7 @@ class PositionMonitor:
             return None
 
         rec = self.storage.get_recent_signal_for_symbol(
-            pos.symbol, max_age_hours=24.0, now_ts=server_now_ts
+            pos.symbol, max_age_hours=24.0, now_ts=server_now_ts, side="short"
         )
         snap = self.storage.get_recent_radar_snapshot(
             pos.symbol, max_age_hours=24.0, now_ts=server_now_ts
@@ -892,7 +892,7 @@ class PositionMonitor:
 
             # 3a) 优先比对 24h 内同币种雷达信号结构（触及 TP1 或突破 SL）
             radar_sig = self.storage.get_recent_signal_for_symbol(
-                order.symbol, max_age_hours=24.0, now_ts=server_now_ts
+                order.symbol, max_age_hours=24.0, now_ts=server_now_ts, side="short"
             )
             if radar_sig and order.open_direction == "short":
                 r_tp1 = float(radar_sig.get("tp1") or 0.0)
